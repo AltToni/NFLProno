@@ -1,6 +1,6 @@
-import { and, eq, inArray, ne } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, ne } from 'drizzle-orm';
 import { db } from './db';
-import { games, oddsSnapshots, weeks } from './db/schema';
+import { games, oddsSnapshots, settings, weeks } from './db/schema';
 import {
 	enrichOdds,
 	getCurrentPeriod,
@@ -9,7 +9,9 @@ import {
 	type EspnGame
 } from './espn';
 import { mockEnabled, mockPollGames } from './espn-mock';
-import { getScoringConfig, currentSeason } from './settings';
+import { getScoringConfig, getSetting, currentSeason } from './settings';
+import { matchsAvecCotes, matchsAvecScores, oddsApiActive } from './odds-api';
+import { semaineNfl } from './semaines-nfl';
 import { stakesFromMoneylines } from '$lib/scoring';
 import { SEASONTYPE_PLAYOFFS, SEASONTYPE_PRESEASON, SEASONTYPE_REGULAR } from '$lib/nfl';
 import { ensureWeek } from './weeks';
@@ -212,6 +214,52 @@ async function cibleAutomatique(season: number): Promise<{ seasontype: number; w
 }
 
 /**
+ * Semaine a figer et ses matchs, depuis The Odds API, en un seul appel
+ * (1 credit).
+ *
+ * La source ne connait pas les semaines : la cible est celle du prochain coup
+ * d'envoi a moins de sept jours (meme regle que `cibleAutomatique`), et les
+ * matchs sont ranges par `semaineNfl()`. Elle ne renvoie que des matchs a venir
+ * ou en cours : une semaine passee ne peut donc pas etre re-figee par ce
+ * chemin, et le dire vaut mieux que creer une semaine vide.
+ */
+async function snapshotOddsApi(
+	season: number,
+	options: { seasontype?: number; week?: number }
+): Promise<{ seasontype: number; week: number; matchs: EspnGame[] }> {
+	const tous = await matchsAvecCotes();
+	const maintenant = now();
+
+	let cible: { seasontype: number; week: number };
+	if (options.seasontype !== undefined && options.week !== undefined) {
+		cible = { seasontype: options.seasontype, week: options.week };
+	} else {
+		const prochain = tous
+			.filter((g) => g.kickoffUtc > maintenant && g.kickoffUtc - maintenant <= AVANCE_MAX_S)
+			.sort((a, b) => a.kickoffUtc - b.kickoffUtc)[0];
+		const semaine = prochain ? semaineNfl(prochain.kickoffUtc, season) : null;
+		if (!semaine) {
+			throw new Error(
+				`The Odds API n'annonce aucun match de la saison ${season} dans les 7 prochains jours.`
+			);
+		}
+		cible = semaine;
+	}
+
+	const matchs = tous.filter((g) => {
+		const s = semaineNfl(g.kickoffUtc, season);
+		return s !== null && s.seasontype === cible.seasontype && s.week === cible.week;
+	});
+	if (matchs.length === 0) {
+		throw new Error(
+			`The Odds API ne renvoie aucun match pour ${season} / type ${cible.seasontype} / ` +
+				`semaine ${cible.week} : elle ne connait que les matchs a venir ou en cours.`
+		);
+	}
+	return { ...cible, matchs };
+}
+
+/**
  * Snapshot hebdomadaire (spec 3, mercredi 09:00) : fige le bareme de la semaine
  * puis ouvre les pronostics.
  *
@@ -232,8 +280,15 @@ export async function runSnapshot(
 
 	let seasontype: number;
 	let week: number;
+	/** Matchs deja fournis, cotes comprises, quand la source est The Odds API. */
+	let matchsFournis: EspnGame[] | null = null;
 
-	if (options.seasontype !== undefined && options.week !== undefined) {
+	if (oddsApiActive()) {
+		const fourni = await snapshotOddsApi(season, options);
+		seasontype = fourni.seasontype;
+		week = fourni.week;
+		matchsFournis = fourni.matchs;
+	} else if (options.seasontype !== undefined && options.week !== undefined) {
 		seasontype = options.seasontype;
 		week = options.week;
 	} else {
@@ -277,16 +332,27 @@ export async function runSnapshot(
 		);
 	}
 
-	const { parsed, raw } = await getScoreboard(season, seasontype, week);
-	if (parsed.games.length === 0) {
-		throw new Error(`Aucun match renvoye par ESPN pour ${season} / type ${seasontype} / semaine ${week}`);
+	let matchsSemaine: EspnGame[];
+	let raw: unknown = null;
+	if (matchsFournis) {
+		matchsSemaine = matchsFournis;
+	} else {
+		const scoreboard = await getScoreboard(season, seasontype, week);
+		if (scoreboard.parsed.games.length === 0) {
+			throw new Error(
+				`Aucun match renvoye par ESPN pour ${season} / type ${seasontype} / semaine ${week}`
+			);
+		}
+		matchsSemaine = scoreboard.parsed.games;
+		raw = scoreboard.raw;
 	}
 
 	const weekRow = ensureWeek(season, seasontype, week);
-	const gamesUpserted = upsertGames(weekRow.id, parsed.games);
+	const gamesUpserted = upsertGames(weekRow.id, matchsSemaine);
 
-	// Complete les cotes manquantes via la core API avant de figer le bareme.
-	const enriched = await enrichOdds(parsed.games);
+	// Avec ESPN, complete les cotes manquantes via la core API avant de figer le
+	// bareme. The Odds API, elle, fournit les cotes avec les matchs.
+	const enriched = matchsFournis ? matchsFournis : await enrichOdds(matchsSemaine);
 
 	const ts = now();
 	let snapshotsCreated = 0;
@@ -314,7 +380,7 @@ export async function runSnapshot(
 			`${snapshotsCreated} baremes figes, ${snapshotsSkipped} conserves, ` +
 			`${fallbacks.length} repli(s)` +
 			(fallbacks.length ? ` -> ${fallbacks.join(', ')}` : ''),
-		{ rawBytes: JSON.stringify(raw).length }
+		{ source: matchsFournis ? 'odds-api' : 'espn', rawBytes: JSON.stringify(raw).length }
 	);
 
 	return {
@@ -374,10 +440,73 @@ async function matchsAJour(w: WeekACarafraichir, season: number): Promise<EspnGa
 	return parsed.games;
 }
 
+/** Horodatage du dernier releve de scores aupres de The Odds API. */
+const CLE_DERNIER_RELEVE = 'odds_api.dernier_releve';
+
+function dernierReleve(): number | null {
+	const ligne = db.select().from(settings).where(eq(settings.key, CLE_DERNIER_RELEVE)).get();
+	const n = ligne ? Number(ligne.value) : NaN;
+	return Number.isFinite(n) ? n : null;
+}
+
+function noterReleve(ts: number): void {
+	db.insert(settings)
+		.values({ key: CLE_DERNIER_RELEVE, value: String(ts), updatedAt: ts })
+		.onConflictDoUpdate({ target: settings.key, set: { value: String(ts), updatedAt: ts } })
+		.run();
+}
+
+/** Un vrai match de la saison a-t-il commence sans etre termine ? */
+function matchEnJeu(season: number): boolean {
+	const ligne = db
+		.select({ id: games.id })
+		.from(games)
+		.innerJoin(weeks, eq(weeks.id, games.weekId))
+		.where(
+			and(
+				eq(weeks.season, season),
+				isNull(weeks.testKind),
+				eq(games.neutralized, 0),
+				inArray(games.status, ['scheduled', 'in']),
+				lte(games.kickoffUtc, now())
+			)
+		)
+		.get();
+	return ligne !== undefined;
+}
+
+/**
+ * Scores de The Odds API, quand il y a lieu de les demander.
+ *
+ * Chaque appel coute 2 credits sur un quota de 500 par mois. On n'appelle donc
+ * que si un match est **en jeu** — commence et pas termine — et pas plus d'une
+ * fois par `scores.intervalle_min`. Hors des fenetres de match, le poll tourne
+ * a vide et ne coute rien.
+ */
+async function scoresFournisseur(
+	season: number
+): Promise<{ matchs: EspnGame[] | null; note: string | null }> {
+	if (!matchEnJeu(season)) {
+		return { matchs: null, note: 'aucun match en jeu : releve des scores inutile' };
+	}
+	const intervalle = getSetting('scores.intervalle_min') * 60;
+	const dernier = dernierReleve();
+	const maintenant = now();
+	if (dernier !== null && maintenant - dernier < intervalle) {
+		const reste = Math.ceil((intervalle - (maintenant - dernier)) / 60);
+		return { matchs: null, note: `prochain releve des scores dans ${reste} min` };
+	}
+	const matchs = await matchsAvecScores();
+	noterReleve(maintenant);
+	return { matchs, note: null };
+}
+
 export interface SyncReport {
 	weeks: number;
 	games: number;
 	finals: number;
+	/** Pourquoi le fournisseur n'a pas ete interroge, s'il ne l'a pas ete. */
+	note: string | null;
 	/**
 	 * Une ligne par semaine dont le rafraichissement a echoue. Une semaine qui
 	 * echoue n'empeche pas les autres d'etre traitees, mais l'echec **remonte** :
@@ -415,6 +544,24 @@ export async function syncScores(): Promise<SyncReport> {
 	let touchedWeeks = 0;
 	const echecs: string[] = [];
 
+	/*
+	 * Avec The Odds API, un seul appel sert toutes les vraies semaines : la
+	 * source renvoie tous les matchs d'un coup, et chaque appel est facture.
+	 * Les semaines de test gardent leur propre chemin (fixtures, rejeu ESPN).
+	 */
+	let fourni: { matchs: EspnGame[] | null; note: string | null } | null = null;
+	let fournisseurEnEchec = false;
+	if (oddsApiActive() && candidates.some((w) => w.testKind === null)) {
+		try {
+			fourni = await scoresFournisseur(season);
+		} catch (error) {
+			const message = `The Odds API : ${(error as Error).message}`;
+			logger.error(`Poll des scores en echec — ${message}`);
+			echecs.push(message);
+			fournisseurEnEchec = true;
+		}
+	}
+
 	for (const w of candidates) {
 		const pending = db
 			.select({ id: games.id })
@@ -424,7 +571,17 @@ export async function syncScores(): Promise<SyncReport> {
 		if (pending.length === 0) continue;
 
 		try {
-			const espnGames = await matchsAJour(w, season);
+			let espnGames: EspnGame[] | null;
+			if (oddsApiActive() && w.testKind === null) {
+				if (fournisseurEnEchec || !fourni?.matchs) continue;
+				// Seuls les matchs de cette semaine encore en attente : le
+				// fournisseur renvoie toute la ligue, et un match deja final en
+				// base n'a rien a recevoir.
+				const attendus = new Set(pending.map((p) => p.id));
+				espnGames = fourni.matchs.filter((g) => attendus.has(g.id));
+			} else {
+				espnGames = await matchsAJour(w, season);
+			}
 			if (!espnGames || espnGames.length === 0) continue;
 			touchedGames += upsertGames(w.id, espnGames);
 			finals += espnGames.filter((g) => g.status === 'final').length;
@@ -439,5 +596,5 @@ export async function syncScores(): Promise<SyncReport> {
 		}
 	}
 
-	return { weeks: touchedWeeks, games: touchedGames, finals, echecs };
+	return { weeks: touchedWeeks, games: touchedGames, finals, echecs, note: fourni?.note ?? null };
 }

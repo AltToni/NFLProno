@@ -106,7 +106,8 @@ const TASKS: Record<TaskName, () => Promise<string>> = {
 		const report = computePendingScores();
 		const bilan =
 			`${sync.games} match(s) rafraichi(s), ${report.gamesScored} match(s) score(s), ` +
-			`${report.picksScored} pronostic(s) calcule(s)`;
+			`${report.picksScored} pronostic(s) calcule(s)` +
+			(sync.note ? ` — ${sync.note}` : '');
 
 		// Un poll qui n'a pas pu joindre ESPN ne doit pas finir « ok » : c'est ce
 		// qui rendait la panne invisible dans le journal et l'etat du systeme.

@@ -58,6 +58,7 @@ L'application ecoute sur `127.0.0.1:3000` ; la base vit dans le volume
 | `SMTP_*` | Serveur d'envoi des magic links. Vide = logs |
 | `ADMIN_EMAIL`, `ADMIN_PSEUDO` | Compte admin cree au premier demarrage |
 | `CRON_*` | Surcharge des planifications ; `CRON_ENABLED=0` desactive l'ordonnanceur |
+| `ODDS_API_KEY` | Cle de The Odds API. **Indispensable en production** : sans elle, l'app interroge ESPN, qui refuse les VPS (voir « Source des donnees ») |
 | `MOCK_ESPN` | `1` active le mode simulation (section 7). Absente en production |
 
 Generer un secret :
@@ -351,6 +352,61 @@ Sur la page match et dans l'historique du joueur, c'est l'inverse : le detail
 Un barème modifie apres coup ne doit pas produire une explication en desaccord
 avec les points deja inscrits au classement.
 
+### Source des donnees
+
+Deux sources, choisies par la seule presence de `ODDS_API_KEY` :
+
+| | ESPN | The Odds API |
+|---|---|---|
+| Quand | pas de cle (developpement, simulation) | cle presente (**production**) |
+| Acces | API publique, sans cle | cle d'API, quota mensuel |
+| Depuis un VPS | **HTTP 403** | autorise |
+| Semaines | fournies par ESPN | deduites de la date (`semaines-nfl.ts`) |
+
+**Pourquoi la bascule.** En decembre 2026, ESPN a commence a repondre HTTP 403
+aux requetes du VPS OVH, alors qu'elle sert normalement une connexion
+residentielle : les plages d'adresses d'hebergeurs sont filtrees. Le snapshot
+et le poll des scores en dependaient tous deux. The Odds API est faite pour
+etre appelee depuis un serveur, et ses conditions autorisent a stocker et
+afficher ses donnees, sans attribution obligatoire.
+
+**Les semaines, sans calendrier.** The Odds API liste des matchs, pas des
+semaines. `semaineNfl()` les reconstitue : la semaine 1 commence le jeudi qui
+suit Labor Day, une semaine court du mardi au lundi, puis viennent les playoffs.
+La regle a ete verifiee contre les 285 matchs de la saison 2026 d'ESPN, sans un
+ecart — y compris les Monday Night Football, qui se jouent un mardi en UTC.
+
+Le Super Bowl se joue une ou deux semaines apres les finales de conference
+selon les annees : tout match qui les suit est donc le Super Bowl, range en
+semaine 5, numero auquel le jeu attache son libelle et son multiplicateur ×3.
+*ESPN, lui, le numerote 4 depuis 2026* : par le chemin ESPN, le Super Bowl
+s'afficherait « Pro Bowl » et vaudrait ×1. Sans consequence tant que la
+production passe par The Odds API, mais a corriger si ESPN redevient la source.
+
+**Les equipes.** La source nomme les equipes en toutes lettres. La table des 32
+equipes (`equipes-nfl.json`, relevee sur ESPN) donne leur abreviation et leur
+logo — les memes abreviations que les matchs crees depuis ESPN, ce qui permet de
+**reconnaitre un match deja en base** (memes equipes, coup d'envoi a moins de
+36 h) et de mettre a jour sa ligne au lieu d'en creer une seconde. C'est ce qui
+a permis de reprendre la semaine 13, creee depuis ESPN, sans perdre un
+pronostic.
+
+**Le quota.** Offre gratuite : 500 credits par mois. Un releve de cotes coute
+1 credit, un releve de scores 2 (`daysFrom=3`, indispensable : sans lui, un
+match termine entre deux polls disparaitrait sans qu'on ait vu son score
+final ; trois jours, le maximum, rattrapent un week-end de panne pour le meme
+prix). Le poll tourne toutes les 15 minutes, mais n'appelle la source que si
+un match est **en jeu** — commence et pas termine — et pas plus d'une fois par
+`scores.intervalle_min` (30 min par defaut). Soit environ 350 credits par mois.
+Le quota restant s'affiche dans `/admin`, en orange sous 100, en rouge sous 20.
+
+**Ce que The Odds API ne fait pas :**
+- la **presaison** : seule la saison reguliere et les playoffs sont rangees ;
+- les **reports et annulations** : un match reporte change juste d'horaire. A
+  neutraliser a la main dans `/admin/matchs` ;
+- le **rejeu** d'une saison passee (outil de test de l'admin) reste sur ESPN, et
+  echoue donc depuis le VPS.
+
 ---
 
 ## 5. Architecture
@@ -370,6 +426,9 @@ src/
     server/
       db/                 schema Drizzle + migrations idempotentes
       espn.ts             client ESPN (retries, double source de cotes)
+      odds-api.ts         client The Odds API, source de la production
+      semaines-nfl.ts     semaine NFL d'un coup d'envoi, sans calendrier
+      equipes-nfl.json    les 32 equipes : abreviation et logo
       sync.ts             snapshot hebdo + poll des scores
       results.ts          calcul des points (idempotent)
       standings.ts        classements, evolution des rangs, stats joueur

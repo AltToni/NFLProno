@@ -6,6 +6,7 @@ import { cronRuns, games, oddsSnapshots, weeks } from './db/schema';
 import { TASK_LABELS, type TaskName } from './cron';
 import { backupDir, backupDirStatus } from './backup';
 import { now } from '$lib/time';
+import { dernierQuota, oddsApiActive } from './odds-api';
 
 /**
  * Etat operationnel du systeme : ce qu'il faut regarder le mercredi matin.
@@ -36,6 +37,12 @@ const SEUIL_POLL = 6 * HEURE;
  * pour un coup d'envoi retarde (meteo, prolongation du match precedent).
  */
 const SEUIL_MATCH_FIGE = HEURE;
+/**
+ * Credits The Odds API restants : sous 100, une semaine chargee peut epuiser le
+ * mois ; sous 20, le prochain dimanche n'ira pas au bout.
+ */
+const SEUIL_QUOTA_BAS = 100;
+const SEUIL_QUOTA_CRITIQUE = 20;
 
 export type Gravite = 'ok' | 'attention' | 'probleme';
 
@@ -239,6 +246,38 @@ export function etatSysteme(): EtatSysteme {
 					? 'des matchs sont en direct'
 					: 'aucun match en direct'
 	});
+
+	// --- Source des donnees ---------------------------------------------------
+	// Avec The Odds API, le quota est la ressource qui peut manquer : a zero, plus
+	// aucun score ne descend jusqu'au mois suivant. Le montrer avant d'y arriver.
+	if (oddsApiActive()) {
+		const quota = dernierQuota();
+		indicateurs.push({
+			cle: 'source',
+			libelle: 'Source des donnees',
+			gravite:
+				quota?.restants === null || quota?.restants === undefined
+					? 'ok'
+					: quota.restants < SEUIL_QUOTA_CRITIQUE
+						? 'probleme'
+						: quota.restants < SEUIL_QUOTA_BAS
+							? 'attention'
+							: 'ok',
+			horodatage: quota?.releveLe ?? null,
+			detail:
+				quota?.restants === null || quota?.restants === undefined
+					? 'The Odds API — quota inconnu, aucun appel encore'
+					: `The Odds API — ${quota.restants} credit(s) restant(s) ce mois-ci`
+		});
+	} else {
+		indicateurs.push({
+			cle: 'source',
+			libelle: 'Source des donnees',
+			gravite: 'ok',
+			horodatage: null,
+			detail: 'ESPN (aucune cle ODDS_API_KEY)'
+		});
+	}
 
 	// --- Sauvegarde -----------------------------------------------------------
 	const fichier = derniereSauvegardeFichier();

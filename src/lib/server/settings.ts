@@ -64,6 +64,19 @@ export const SETTING_DEFS = {
 		max: 1,
 		step: 0.05
 	},
+	/**
+	 * Le fournisseur facture chaque appel (500 credits / mois en offre
+	 * gratuite). A 30 minutes, une saison consomme environ 350 credits par
+	 * mois ; 15 minutes doublerait la facture et depasserait l'offre gratuite.
+	 */
+	'scores.intervalle_min': {
+		value: 30,
+		label: 'Intervalle minimal entre deux releves de scores pendant les matchs (minutes)',
+		group: 'Source de donnees',
+		min: 15,
+		max: 120,
+		step: 5
+	},
 	'scoring.draw_factor': {
 		value: 0.5,
 		label: 'Part des points de base en cas de match nul',
