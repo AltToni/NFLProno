@@ -30,6 +30,12 @@ const SEUIL_SAUVEGARDE = 2 * JOUR;
 const SEUIL_SNAPSHOT = 8 * JOUR;
 /** Le poll tourne toutes les 15 min pendant la fenetre de matchs. */
 const SEUIL_POLL = 6 * HEURE;
+/**
+ * Delai apres le coup d'envoi au-dela duquel un match encore « a venir » en base
+ * signale un poll en panne. Une heure : quatre polls rates, et assez de marge
+ * pour un coup d'envoi retarde (meteo, prolongation du match precedent).
+ */
+const SEUIL_MATCH_FIGE = HEURE;
 
 export type Gravite = 'ok' | 'attention' | 'probleme';
 
@@ -189,17 +195,49 @@ export function etatSysteme(): EtatSysteme {
 	const enCours = (matchEnCours?.n ?? 0) > 0;
 	const agePoll = dernierPoll ? maintenant - dernierPoll : null;
 
+	/**
+	 * Le symptome, plutot que sa cause : un match dont le coup d'envoi est passe
+	 * depuis longtemps mais qui est toujours « a venir » en base. Quelle que soit
+	 * la raison — ESPN injoignable, tache qui ne tourne pas, semaine mal
+	 * rattachee — c'est exactement ce que voient les joueurs : des resultats qui
+	 * ne descendent pas.
+	 *
+	 * Sans ce controle, l'indicateur etait aveugle a cette panne : il ne pouvait
+	 * passer au rouge qu'en voyant des matchs « en direct », or un poll qui
+	 * n'aboutit jamais n'en marque aucun.
+	 */
+	const enRetard = db
+		.select({ n: sql<number>`count(*)` })
+		.from(games)
+		.innerJoin(weeks, eq(weeks.id, games.weekId))
+		.where(
+			and(
+				isNull(weeks.testKind),
+				eq(games.status, 'scheduled'),
+				eq(games.neutralized, 0),
+				lte(games.kickoffUtc, maintenant - SEUIL_MATCH_FIGE),
+				gte(games.kickoffUtc, maintenant - 7 * JOUR)
+			)
+		)
+		.get();
+	const figes = enRetard?.n ?? 0;
+
 	indicateurs.push({
 		cle: 'poll',
 		libelle: 'Dernier poll des scores',
 		gravite:
-			enCours && (agePoll === null || agePoll > SEUIL_POLL)
+			figes > 0 || (enCours && (agePoll === null || agePoll > SEUIL_POLL))
 				? 'probleme'
 				: enSaison && agePoll !== null && agePoll > SEUIL_POLL
 					? 'attention'
 					: 'ok',
 		horodatage: dernierPoll,
-		detail: enCours ? 'des matchs sont en direct' : 'aucun match en direct'
+		detail:
+			figes > 0
+				? `${figes} match(s) commence(s) depuis plus d'une heure, toujours « a venir » en base`
+				: enCours
+					? 'des matchs sont en direct'
+					: 'aucun match en direct'
 	});
 
 	// --- Sauvegarde -----------------------------------------------------------

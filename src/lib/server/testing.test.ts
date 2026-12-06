@@ -30,6 +30,7 @@ type Modules = {
 	health: typeof import('./health');
 	espnMock: typeof import('./espn-mock');
 	sync: typeof import('./sync');
+	cron: typeof import('./cron');
 };
 
 let m: Modules;
@@ -56,7 +57,8 @@ beforeAll(async () => {
 		weeks: await import('./weeks'),
 		health: await import('./health'),
 		espnMock: await import('./espn-mock'),
-		sync: await import('./sync')
+		sync: await import('./sync'),
+		cron: await import('./cron')
 	};
 
 	m.settings.seedSettings();
@@ -462,4 +464,78 @@ describe('purgeTestWeeks', () => {
 		expect(m.weeks.getWeekById(encore.weekId)?.number).toBe(90);
 		m.testing.purgeTestWeeks();
 	});
+});
+
+/**
+ * Le poll des scores ne doit jamais tomber en panne en silence.
+ *
+ * Panne vecue en saison : la tache « results » tournait toutes les 15 minutes,
+ * finissait « ok » avec zero match rafraichi, et l'etat du systeme restait vert
+ * — pendant que les resultats ne descendaient plus. Deux protections, chacune
+ * testee ici : le symptome est detecte, et la cause fait echouer la tache.
+ */
+describe('poll des scores : une panne se voit', () => {
+	let semaineEnCoursId: number;
+	const MATCH_FIGE = 'reel-fige-401';
+
+	beforeAll(() => {
+		const { db } = m.db;
+		const { weeks, games } = m.schema;
+		const maintenant = Math.floor(Date.now() / 1000);
+
+		// Une vraie semaine ouverte, dont un match a commence il y a deux heures
+		// mais est toujours « a venir » en base : exactement l'etat de la panne.
+		semaineEnCoursId = db
+			.insert(weeks)
+			.values({ season: saison, seasontype: 2, number: 14, label: 'Semaine 14', status: 'ouverte' })
+			.returning({ id: weeks.id })
+			.get().id;
+		db.insert(games)
+			.values({
+				id: MATCH_FIGE,
+				weekId: semaineEnCoursId,
+				homeAbbr: 'DET',
+				homeName: 'Detroit Lions',
+				awayAbbr: 'GB',
+				awayName: 'Green Bay Packers',
+				kickoffUtc: maintenant - 2 * 3600,
+				status: 'scheduled',
+				updatedAt: 1
+			})
+			.run();
+	});
+
+	afterAll(() => {
+		const { db } = m.db;
+		const { weeks, games } = m.schema;
+		db.delete(games).where(eq(games.id, MATCH_FIGE)).run();
+		db.delete(weeks).where(eq(weeks.id, semaineEnCoursId)).run();
+	});
+
+	it("l'etat du systeme signale un match commence mais toujours a venir", () => {
+		const poll = m.health.etatSysteme().indicateurs.find((i) => i.cle === 'poll')!;
+		expect(poll.gravite).toBe('probleme');
+		expect(poll.detail).toMatch(/1 match\(s\) commence\(s\).*toujours « a venir »/);
+	});
+
+	it('une panne ESPN fait echouer la tache, au lieu de finir « ok »', async () => {
+		const fetchKo = vi
+			.spyOn(globalThis, 'fetch')
+			.mockRejectedValue(new Error('connect ECONNREFUSED'));
+		try {
+			const resultat = await m.cron.runTask('results', 'manuel');
+
+			expect(resultat.ok).toBe(false);
+			// Le message nomme la semaine et la cause : c'est ce que l'admin lira.
+			expect(resultat.message).toMatch(/echec ESPN/);
+			expect(resultat.message).toMatch(/S14/);
+			expect(resultat.message).toMatch(/ECONNREFUSED/);
+
+			// Et c'est bien enregistre comme un echec dans le journal des taches.
+			const derniere = m.cron.recentRuns(1)[0];
+			expect(derniere).toMatchObject({ name: 'results', status: 'error' });
+		} finally {
+			fetchKo.mockRestore();
+		}
+	}, 20_000);
 });
