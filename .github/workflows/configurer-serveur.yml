@@ -1,0 +1,178 @@
+# Pousse la configuration du serveur de production sans s'y connecter a la main.
+#
+# Lancement : onglet Actions → « Configurer le serveur » → Run workflow.
+#
+# Ce que fait le workflow, dans l'ordre :
+#  1. ecrit ODDS_API_KEY (secret GitHub du meme nom) dans /opt/nflprono/.env,
+#     en remplacant une valeur existante, apres une copie de sauvegarde du
+#     fichier ;
+#  2. rend le dossier des sauvegardes inscriptible par le conteneur (uid 1000).
+#     Il passe par un conteneur root plutot que par sudo : le compte de
+#     deploiement est dans le groupe docker, pas dans les sudoers sans mot de
+#     passe ;
+#  3. recree le conteneur pour qu'il relise .env ;
+#  4. verifie : application en ligne, cle chargee, sauvegardes inscriptibles,
+#     puis attend le prochain poll des scores et en affiche le bilan.
+#
+# Pourquoi un secret et pas un commit : le depot est public. Une cle commitee
+# serait publiee, et resterait dans l'historique meme effacee.
+#
+# Idempotent : le relancer remet la meme cle et ne change rien d'autre.
+
+name: Configurer le serveur
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Jamais en meme temps qu'un deploiement : les deux redemarrent le conteneur.
+concurrency:
+  group: deploiement-production
+  cancel-in-progress: false
+
+env:
+  URL_PUBLIQUE: https://prono.tyvia.eu
+  DOSSIER: /opt/nflprono
+
+jobs:
+  configurer:
+    name: Configurer la production
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verifier le secret
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: |
+          set -euo pipefail
+          cle=$(printf '%s' "$ODDS_API_KEY" | tr -d '\r\n')
+          test -n "$cle" || { echo "::error::secret ODDS_API_KEY absent"; exit 1; }
+          # Une cle The Odds API est hexadecimale. Tout autre caractere trahirait
+          # un copier-coller rate, et ne doit pas finir dans .env.
+          if ! printf '%s' "$cle" | grep -Eq '^[A-Za-z0-9]{20,64}$'; then
+            echo "::error::ODDS_API_KEY n'a pas la forme d'une cle The Odds API (lettres et chiffres, 20 a 64)."
+            exit 1
+          fi
+          echo "Cle presente : ${#cle} caracteres."
+
+      - name: Preparer la connexion SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST" || { echo "::error::secret DEPLOY_HOST absent"; exit 1; }
+          test -n "$DEPLOY_USER" || { echo "::error::secret DEPLOY_USER absent"; exit 1; }
+          test -n "$DEPLOY_SSH_KEY" || { echo "::error::secret DEPLOY_SSH_KEY absent"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploiement
+          chmod 600 ~/.ssh/deploiement
+          if ! ssh-keygen -y -f ~/.ssh/deploiement > /dev/null 2>&1 < /dev/null; then
+            echo "::error::DEPLOY_SSH_KEY n'est pas une cle privee OpenSSH exploitable."
+            exit 1
+          fi
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS absent, empreinte SSH acceptee sans verification"
+            ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          {
+            echo 'Host prod'
+            echo "  HostName $DEPLOY_HOST"
+            echo "  User $DEPLOY_USER"
+            echo '  IdentityFile ~/.ssh/deploiement'
+            echo '  BatchMode yes'
+            echo '  ConnectTimeout 15'
+          } > ~/.ssh/config
+
+      - name: Ecrire la cle et reparer les sauvegardes
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        # Le script distant est passe en argument de ssh ; la cle, elle, voyage
+        # seule sur l'entree standard. Elle n'apparait donc ni dans la ligne de
+        # commande (visible dans `ps`), ni dans un journal.
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$ODDS_API_KEY" | tr -d '\r' | ssh prod "cd $DOSSIER && "'
+            set -eu
+            IFS= read -r cle
+
+            test -f .env || { echo "ERREUR : $(pwd)/.env introuvable"; exit 1; }
+            test -w .env || { echo "ERREUR : .env non modifiable par $(id -un)"; exit 1; }
+
+            # 1. La cle. Copie de sauvegarde d abord, puis reecriture EN PLACE
+            #    (cat >) : le fichier garde son proprietaire et ses droits, ce
+            #    que ne ferait pas un mv d un fichier temporaire.
+            copie=".env.avant-config-$(date -u +%Y%m%d-%H%M%S)"
+            cp -p .env "$copie"
+            tmp=$(mktemp)
+            grep -v "^ODDS_API_KEY=" .env > "$tmp" || true
+            if [ -s "$tmp" ] && [ -n "$(tail -c1 "$tmp")" ]; then printf "\n" >> "$tmp"; fi
+            printf "ODDS_API_KEY=%s\n" "$cle" >> "$tmp"
+            cat "$tmp" > .env
+            rm -f "$tmp"
+            echo "cle ecrite dans .env (copie de l ancien fichier : $copie)"
+
+            # 2. Sauvegardes. Docker cree en root le dossier source d un montage
+            #    absent : le conteneur, en uid 1000, ne peut alors rien y ecrire.
+            #    Un conteneur root rend le dossier a l uid 1000, sans sudo.
+            docker compose run -T --rm --no-deps --user root --entrypoint chown app 1000:1000 /backup
+            echo "dossier backup rendu a l uid 1000 : $(stat -c "%u:%g %A" backup)"
+
+            # 3. Relire .env : seul un conteneur recree prend la nouvelle cle.
+            docker compose up -d --force-recreate app
+          '
+
+      - name: Attendre que l'application reponde
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL_PUBLIQUE/api/health" || echo 000)
+            echo "tentative $i : /api/health -> $code"
+            [ "$code" = 200 ] && exit 0
+            sleep 2
+          done
+          echo "::error::/api/health n'a pas repondu 200 en 60 s"
+          exit 1
+
+      - name: Verifier la cle et les sauvegardes dans le conteneur
+        run: |
+          set -euo pipefail
+          # La longueur seulement : la valeur ne sort jamais du conteneur.
+          ssh prod 'docker exec nfl-pronos sh -c '"'"'
+            set -eu
+            if [ -n "${ODDS_API_KEY:-}" ]; then
+              echo "cle chargee par l application (${#ODDS_API_KEY} caracteres)"
+            else
+              echo "ERREUR : ODDS_API_KEY absente du conteneur"; exit 1
+            fi
+            f=/backup/.test-ecriture
+            touch "$f" && rm -f "$f" && echo "sauvegardes inscriptibles par l uid $(id -u)"
+          '"'"''
+
+      - name: Attendre le prochain poll des scores
+        # Le poll tourne toutes les 15 minutes, du jeudi au lundi. Son bilan dit
+        # si The Odds API a repondu, et combien de matchs ont ete mis a jour.
+        run: |
+          set -euo pipefail
+          debut=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for i in $(seq 1 36); do
+            ligne=$(ssh prod "docker logs --since $debut nfl-pronos 2>&1 | grep 'Tache results' | tail -1" || true)
+            if [ -n "$ligne" ]; then
+              echo "$ligne"
+              if printf '%s' "$ligne" | grep -q "en echec"; then
+                echo "::error::le poll a echoue, voir le message ci-dessus"
+                exit 1
+              fi
+              echo "::notice::Poll des scores : $ligne"
+              exit 0
+            fi
+            echo "attente du poll ($i/36)…"
+            sleep 30
+          done
+          echo "::warning::aucun poll dans les 18 dernieres minutes (hors jeudi-lundi, c'est normal)."
