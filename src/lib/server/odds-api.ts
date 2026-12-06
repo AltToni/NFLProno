@@ -318,12 +318,15 @@ export async function matchsAvecCotes(): Promise<EspnGame[]> {
 }
 
 /**
- * Matchs en cours, a venir et termines depuis la veille, avec leurs scores.
- * `daysFrom=1` est indispensable : sans lui, un match termine entre deux polls
- * disparaitrait de la reponse sans qu'on ait jamais vu son score final.
+ * Matchs en cours, a venir et termines depuis trois jours, avec leurs scores.
+ *
+ * `daysFrom` est indispensable : sans lui, un match termine entre deux polls
+ * disparaitrait de la reponse sans qu'on ait jamais vu son score final. Trois
+ * jours, le maximum de l'API, pour le meme prix qu'un seul : un poll en panne
+ * tout un week-end se rattrape encore le lundi.
  */
 export async function matchsAvecScores(): Promise<EspnGame[]> {
-	const brut = await appeler<ScoresEvent[]>('scores/', { daysFrom: '1', dateFormat: 'unix' });
+	const brut = await appeler<ScoresEvent[]>('scores/', { daysFrom: '3', dateFormat: 'unix' });
 	const maintenant = now();
 	return rattacher(
 		brut

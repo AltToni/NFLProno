@@ -163,14 +163,15 @@ describe('rattachement aux matchs deja en base', () => {
 });
 
 describe('appels a l\'API', () => {
-	it('demande les scores avec daysFrom=1 et releve le quota', async () => {
+	it('demande les scores sur trois jours et releve le quota', async () => {
 		const espion = vi.spyOn(globalThis, 'fetch').mockResolvedValue(reponse([], 200, '398'));
 		await api.matchsAvecScores();
 
 		const url = new URL(String(espion.mock.calls[0][0]));
 		expect(url.pathname).toBe('/v4/sports/americanfootball_nfl/scores/');
-		// Sans daysFrom, un match termine entre deux polls disparaitrait.
-		expect(url.searchParams.get('daysFrom')).toBe('1');
+		// Sans daysFrom, un match termine entre deux polls disparaitrait ; trois
+		// jours (le maximum) rattrapent un week-end de panne.
+		expect(url.searchParams.get('daysFrom')).toBe('3');
 		expect(url.searchParams.get('dateFormat')).toBe('unix');
 		expect(api.dernierQuota()).toMatchObject({ restants: 398, utilises: 88, dernierCout: 2 });
 	});

@@ -392,9 +392,10 @@ a permis de reprendre la semaine 13, creee depuis ESPN, sans perdre un
 pronostic.
 
 **Le quota.** Offre gratuite : 500 credits par mois. Un releve de cotes coute
-1 credit, un releve de scores 2 (`daysFrom=1`, indispensable : sans lui, un
+1 credit, un releve de scores 2 (`daysFrom=3`, indispensable : sans lui, un
 match termine entre deux polls disparaitrait sans qu'on ait vu son score
-final). Le poll tourne toutes les 15 minutes, mais n'appelle la source que si
+final ; trois jours, le maximum, rattrapent un week-end de panne pour le meme
+prix). Le poll tourne toutes les 15 minutes, mais n'appelle la source que si
 un match est **en jeu** — commence et pas termine — et pas plus d'une fois par
 `scores.intervalle_min` (30 min par defaut). Soit environ 350 credits par mois.
 Le quota restant s'affiche dans `/admin`, en orange sous 100, en rouge sous 20.
