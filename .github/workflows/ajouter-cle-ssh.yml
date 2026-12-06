@@ -1,0 +1,137 @@
+# Ajoute une cle publique SSH au compte de deploiement du VPS.
+#
+# Sert a se redonner un acces direct au serveur sans passer par la console de
+# l'hebergeur : le workflow utilise les secrets du deploiement (DEPLOY_HOST,
+# DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS) pour se connecter, puis
+# ajoute la cle a ~/.ssh/authorized_keys si elle n'y est pas deja.
+#
+# Lancement : onglet Actions → « Ajouter une cle SSH au VPS » → Run workflow.
+#
+# Idempotent : relance sans effet si la cle est deja presente. La comparaison
+# porte sur le corps de la cle (type + base64), pas sur le commentaire : la meme
+# cle avec un autre commentaire compte comme deja presente.
+
+name: Ajouter une cle SSH au VPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      cle:
+        description: Cle publique a autoriser (une ligne, format OpenSSH)
+        required: true
+        default: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBN+yBZ2xM5dw4nQaevzzV/A1r+dhjvHmha09op8s9+n tonio@Snow
+
+permissions:
+  contents: read
+
+# Jamais en meme temps qu'un deploiement : les deux ouvrent une session sur le
+# meme compte du meme serveur.
+concurrency:
+  group: deploiement-production
+  cancel-in-progress: false
+
+jobs:
+  ajouter:
+    name: Autoriser la cle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Valider la cle fournie
+        # La cle arrive par une variable d'environnement, jamais interpolee dans
+        # le script : une saisie contenant des guillemets ou un `;` ne peut donc
+        # pas devenir une commande, ni ici ni sur le serveur.
+        env:
+          CLE: ${{ inputs.cle }}
+        run: |
+          set -euo pipefail
+          # Retire le CR d'un copier-coller Windows et les blancs aux extremites.
+          cle=${CLE//$'\r'/}
+          cle=${cle#"${cle%%[![:space:]]*}"}
+          cle=${cle%"${cle##*[![:space:]]}"}
+
+          # Aucun caractere de controle, saut de ligne compris. Ce n'est pas du
+          # zele : la cle est ecrite dans $GITHUB_ENV, ou un saut de ligne
+          # permettrait d'injecter une variable d'environnement arbitraire dans
+          # les etapes suivantes. Et `grep` validant ligne par ligne, une seule
+          # ligne valide suffirait a faire passer tout le reste.
+          if [[ "$cle" == *[[:cntrl:]]* ]]; then
+            echo "::error::Cle refusee : elle doit tenir sur une seule ligne, sans caractere de controle."
+            exit 1
+          fi
+
+          # Un type connu, un corps base64, un commentaire facultatif aux
+          # caracteres sages. Les options de authorized_keys (command=, from=...)
+          # sont refusees : ce workflow n'ajoute que des cles simples.
+          motif='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}( [A-Za-z0-9@._+-]+)*$'
+          if [[ ! "$cle" =~ $motif ]]; then
+            echo "::error::Cle refusee : il faut une seule ligne « type base64 [commentaire] », par exemple le contenu d'un fichier .pub."
+            exit 1
+          fi
+
+          # ssh-keygen confirme que le base64 decode bien en une cle valide.
+          printf '%s\n' "$cle" > cle.pub
+          if ! empreinte=$(ssh-keygen -l -f cle.pub 2>/dev/null); then
+            echo "::error::Cle refusee : le contenu ne decode pas en une cle publique valide (tronquee ?)."
+            exit 1
+          fi
+          echo "Cle valide : $empreinte"
+          echo "CLE_VALIDE=$cle" >> "$GITHUB_ENV"
+
+      - name: Preparer la connexion SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST" || { echo "::error::secret DEPLOY_HOST absent"; exit 1; }
+          test -n "$DEPLOY_USER" || { echo "::error::secret DEPLOY_USER absent"; exit 1; }
+          test -n "$DEPLOY_SSH_KEY" || { echo "::error::secret DEPLOY_SSH_KEY absent"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          # Un secret colle depuis Windows arrive souvent en CRLF.
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploiement
+          chmod 600 ~/.ssh/deploiement
+          if ! ssh-keygen -y -f ~/.ssh/deploiement > /dev/null 2>&1 < /dev/null; then
+            echo "::error::DEPLOY_SSH_KEY n'est pas une cle privee OpenSSH exploitable."
+            exit 1
+          fi
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS absent, empreinte SSH acceptee sans verification"
+            ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Ajouter la cle si elle est absente
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$CLE_VALIDE" | ssh -i ~/.ssh/deploiement -o BatchMode=yes -o ConnectTimeout=15 \
+            "$DEPLOY_USER@$DEPLOY_HOST" '
+              set -eu
+              IFS= read -r cle
+              corps=$(printf "%s" "$cle" | cut -d" " -f2)
+              mkdir -p ~/.ssh && chmod 700 ~/.ssh
+              touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+              if grep -qF "$corps" ~/.ssh/authorized_keys; then
+                echo "DEJA_PRESENTE"
+              else
+                # Si le fichier ne finit pas par un saut de ligne, la cle se
+                # collerait a la precedente et les deux deviendraient invalides.
+                if [ -s ~/.ssh/authorized_keys ] && [ -n "$(tail -c1 ~/.ssh/authorized_keys)" ]; then
+                  printf "\n" >> ~/.ssh/authorized_keys
+                fi
+                printf "%s\n" "$cle" >> ~/.ssh/authorized_keys
+                echo "AJOUTEE"
+              fi
+              echo "cles autorisees : $(grep -cE "^[^#[:space:]]" ~/.ssh/authorized_keys)"
+            ' | tee resultat.txt
+
+          if grep -q '^AJOUTEE' resultat.txt; then
+            echo "::notice::Cle ajoutee a ~/.ssh/authorized_keys de $DEPLOY_USER."
+          else
+            echo "::notice::Cle deja presente, rien a faire."
+          fi
