@@ -374,11 +374,24 @@ async function matchsAJour(w: WeekACarafraichir, season: number): Promise<EspnGa
 	return parsed.games;
 }
 
+export interface SyncReport {
+	weeks: number;
+	games: number;
+	finals: number;
+	/**
+	 * Une ligne par semaine dont le rafraichissement a echoue. Une semaine qui
+	 * echoue n'empeche pas les autres d'etre traitees, mais l'echec **remonte** :
+	 * c'est a l'appelant de faire echouer la tache, pour que le journal admin et
+	 * l'etat du systeme le montrent.
+	 */
+	echecs: string[];
+}
+
 /**
  * Rafraichit statuts et scores des semaines encore en cours, sans jamais
  * toucher au bareme fige.
  */
-export async function syncScores(): Promise<{ weeks: number; games: number; finals: number }> {
+export async function syncScores(): Promise<SyncReport> {
 	const season = currentSeason();
 
 	// On rafraichit toute semaine ouverte, plus toute semaine contenant encore
@@ -400,6 +413,7 @@ export async function syncScores(): Promise<{ weeks: number; games: number; fina
 	let touchedGames = 0;
 	let finals = 0;
 	let touchedWeeks = 0;
+	const echecs: string[] = [];
 
 	for (const w of candidates) {
 		const pending = db
@@ -416,11 +430,14 @@ export async function syncScores(): Promise<{ weeks: number; games: number; fina
 			finals += espnGames.filter((g) => g.status === 'final').length;
 			touchedWeeks++;
 		} catch (error) {
-			logger.error(
-				`Poll des scores en echec pour T${w.seasontype}/S${w.number} : ${(error as Error).message}`
-			);
+			// Jusqu'ici l'erreur s'arretait au log du conteneur : la tache finissait
+			// « ok » avec zero match rafraichi, et l'admin ne voyait rien. Elle est
+			// desormais rapportee, pour que la tache echoue en clair.
+			const message = `T${w.seasontype}/S${w.number} : ${(error as Error).message}`;
+			logger.error(`Poll des scores en echec pour ${message}`);
+			echecs.push(message);
 		}
 	}
 
-	return { weeks: touchedWeeks, games: touchedGames, finals };
+	return { weeks: touchedWeeks, games: touchedGames, finals, echecs };
 }
